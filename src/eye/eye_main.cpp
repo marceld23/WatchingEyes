@@ -31,7 +31,9 @@ static const bool kIsLeft = false;
 // Display
 // ----------------------------------------------------------------------------
 static WaveshareLCD lcd;
-static LGFX_Sprite canvas(&lcd);  // off-screen buffer for flicker-free drawing
+static LGFX_Sprite canvas(&lcd);    // off-screen buffer for flicker-free drawing
+static LGFX_Sprite irisSpr(&lcd);   // precomputed iris texture (rebuilt on color change)
+static LGFX_Sprite scleraSpr(&lcd); // baked spherical sclera (built once, in PSRAM)
 
 static const int SCREEN = 240;
 static const int CX = SCREEN / 2;  // 120
@@ -44,21 +46,167 @@ static const int PUPIL_R = 26;
 static const int MAX_PUPIL_OFFSET = 46;  // how far the pupil can travel from center
 
 // Colors
-static const uint16_t COL_BG = 0x0000;      // black
-static const uint16_t COL_SCLERA = 0xFFFF;  // white
-static const uint16_t COL_PUPIL = 0x0000;   // black
-static const uint16_t COL_HILITE = 0xFFFF;  // catch-light
+static const uint16_t COL_BG = 0x0000;  // black
 
-// Iris color is configurable (CONFIG messages). Defaults to blue.
-static uint16_t g_irisColor = 0x041F;
-static uint16_t g_irisRing = 0x021A;
+// Sclera base tone — warm off-white (not pure white). Shaded as a lit sphere in
+// buildSclera(); these are just the bright base the shading scales.
+static const int SCLERA_CR = 250, SCLERA_CG = 249, SCLERA_CB = 244;
 
-static uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
+// Iris base color (configurable via CONFIG messages). Defaults to blue.
+static uint8_t g_irisR = 0x20, g_irisG = 0x60, g_irisB = 0xFF;
+
+static inline uint16_t rgb565(int r, int g, int b) {
+  if (r < 0) r = 0; else if (r > 255) r = 255;
+  if (g < 0) g = 0; else if (g > 255) g = 255;
+  if (b < 0) b = 0; else if (b > 255) b = 255;
   return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
 }
+// Iris base color scaled by a brightness factor (1.0 = base color).
+static inline uint16_t irisShade(float f) {
+  return rgb565((int)(g_irisR * f), (int)(g_irisG * f), (int)(g_irisB * f));
+}
+// Linear blend between two RGB triples by t in [0,1].
+static inline uint16_t mix565(int r1, int g1, int b1, int r2, int g2, int b2, float t) {
+  return rgb565((int)(r1 + (r2 - r1) * t), (int)(g1 + (g2 - g1) * t),
+                (int)(b1 + (b2 - b1) * t));
+}
 static void setIrisColor(uint8_t r, uint8_t g, uint8_t b) {
-  g_irisColor = rgb565(r, g, b);
-  g_irisRing = rgb565(r / 2, g / 2, b / 2);  // darker rim
+  g_irisR = r;
+  g_irisG = g;
+  g_irisB = b;
+}
+
+// --- Stage 2: precomputed photo-style iris texture --------------------------
+// Rendered once per color change into a small sprite, then blitted (with a
+// transparent key) each frame. Pixels outside the iris radius are the key color.
+static const int IRIS_TEX = 2 * IRIS_R + 4;  // 112
+static const int IRIS_TC = IRIS_TEX / 2;     // texture center
+static const uint16_t IRIS_KEY = 0xF81F;     // magenta transparent key (never produced by iris)
+static bool g_irisDirty = true;
+
+static uint32_t hash2(int x, int y) {
+  uint32_t h = (uint32_t)(x * 374761393 + y * 668265263);
+  h = (h ^ (h >> 13)) * 1274126177u;
+  return h ^ (h >> 16);
+}
+
+// Build the iris texture from the current base color. ~one-time cost on change.
+static void buildIrisTexture() {
+  if (irisSpr.width() == 0) {
+    irisSpr.setColorDepth(16);
+    if (!irisSpr.createSprite(IRIS_TEX, IRIS_TEX)) {
+      Serial.println("[eye] iris texture alloc failed");
+      return;
+    }
+  }
+  irisSpr.fillSprite(IRIS_KEY);
+  irisSpr.startWrite();
+  for (int y = 0; y < IRIS_TEX; y++) {
+    int dy = y - IRIS_TC;
+    for (int x = 0; x < IRIS_TEX; x++) {
+      int dx = x - IRIS_TC;
+      float rr = sqrtf((float)(dx * dx + dy * dy));
+      if (rr > IRIS_R) continue;                  // transparent outside the iris
+      float rn = rr / IRIS_R;                      // 0 center .. 1 limbus
+      float ang = atan2f((float)dy, (float)dx);    // -pi..pi
+
+      float f = 0.58f + (1.0f - rn) * 0.55f;       // base: darker outer, lighter inner
+      // collarette: a brighter ring partway out
+      f += expf(-powf((rn - 0.42f) * 6.0f, 2.0f)) * 0.32f;
+      // limbal ring: strong darkening at the outer edge
+      if (rn > 0.88f) f *= 0.40f;
+      else if (rn > 0.78f) f *= 0.72f;
+      // radial fibers: layered angular striations, stronger toward the edge
+      float fib = sinf(ang * 50.0f) * 0.5f + sinf(ang * 27.0f + 1.7f) * 0.35f +
+                  sinf(ang * 13.0f + 0.6f) * 0.20f;
+      f += fib * (0.16f * rn);
+      // crypts: irregular blotches concentrated near the collarette
+      uint32_t hn = hash2((int)(ang * 22.0f), (int)(rn * 18.0f));
+      f += (((hn & 0xFF) / 255.0f) - 0.5f) * 0.14f * (1.0f - fabsf(rn - 0.5f) * 1.6f);
+
+      if (f < 0.12f) f = 0.12f;
+      else if (f > 1.40f) f = 1.40f;
+      // slight desaturation toward the limbus (mix base color toward gray)
+      float desat = rn * 0.18f;
+      int base = (int)((g_irisR + g_irisG + g_irisB) / 3);
+      int rC = (int)((g_irisR * (1 - desat) + base * desat) * f);
+      int gC = (int)((g_irisG * (1 - desat) + base * desat) * f);
+      int bC = (int)((g_irisB * (1 - desat) + base * desat) * f);
+      uint16_t col = rgb565(rC, gC, bC);
+      if (col == IRIS_KEY) col = rgb565(rC, gC, bC - 8);  // never collide with the key
+      irisSpr.writePixel(x, y, col);
+    }
+  }
+  irisSpr.endWrite();
+  g_irisDirty = false;
+}
+
+// The eyeball is a rigid sphere: iris AND sclera (with veins) rotate together.
+// We bake an eyeball texture LARGER than the visible aperture and shift it by the
+// same offset as the iris each frame, so the white + veins move with the gaze
+// without a gap appearing at the trailing edge.
+static const int R_EYE = SCLERA_R + MAX_PUPIL_OFFSET + 4;  // 166: eyeball texture radius
+static const int EYE_TEX = 2 * R_EYE;                      // 332
+static const int ETC = R_EYE;                              // texture center
+
+// Faint vascular veins on the eyeball surface, baked once (they move with it).
+static void drawVeins() {
+  static const float ang0[6] = {2.7f, 3.5f, -0.35f, 0.5f, 2.1f, -1.0f};
+  for (int v = 0; v < 6; v++) {
+    float a = ang0[v];
+    float ca = cosf(a), sa = sinf(a);
+    float r0 = 112, r1 = 62;  // from near the visible rim inward
+    uint16_t col = rgb565(198, 150, 150);  // faint desaturated red
+    float px2 = ETC + ca * r0, py2 = ETC + sa * r0;
+    for (int s = 1; s <= 5; s++) {
+      float t = s / 5.0f;
+      float r = r0 + (r1 - r0) * t;
+      float wob = sinf(t * 6.0f + v) * 5.0f;
+      float nx = ETC + ca * r - sa * wob;
+      float ny = ETC + sa * r + ca * wob;
+      scleraSpr.drawLine((int)px2, (int)py2, (int)nx, (int)ny, col);
+      if (s == 3)  // a small side branch
+        scleraSpr.drawLine((int)nx, (int)ny, (int)(nx + (v % 2 ? 13 : -13)),
+                           (int)(ny + (v % 2 ? 9 : -7)), col);
+      px2 = nx;
+      py2 = ny;
+    }
+  }
+}
+
+// Build the spherical eyeball texture once (warm off-white, quadratic spherical
+// falloff so the corneal centre is brightest, soft anti-aliased rim, veins).
+// Lives in PSRAM. Moves with the gaze in drawEye().
+static void buildSclera() {
+  scleraSpr.setColorDepth(16);
+  scleraSpr.setPsram(true);
+  if (!scleraSpr.createSprite(EYE_TEX, EYE_TEX)) {
+    Serial.println("[eye] sclera sprite alloc failed — using procedural fallback");
+    return;
+  }
+  scleraSpr.fillScreen(COL_BG);
+  scleraSpr.startWrite();
+  for (int y = 0; y < EYE_TEX; y++) {
+    int dy = y - ETC;
+    for (int x = 0; x < EYE_TEX; x++) {
+      int dx = x - ETC;
+      float rr = sqrtf((float)(dx * dx + dy * dy));
+      if (rr > R_EYE) continue;  // black outside the eyeball
+
+      float rn = rr / (float)R_EYE;          // 0 centre .. 1 edge
+      float sh = 1.03f - rn * rn * 0.55f;    // quadratic spherical falloff (bright centre)
+      if (rn > 0.92f) sh *= 1.0f - (rn - 0.92f) / 0.08f * 0.9f;  // soft anti-aliased rim
+      if (sh < 0.14f) sh = 0.14f;
+
+      float pink = dy > 0 ? (dy / (float)R_EYE) * 0.10f : 0.0f;  // faint warm tint low
+      int R = (int)(SCLERA_CR * sh + pink * 22);
+      int G = (int)(SCLERA_CG * sh - pink * 6);
+      int B = (int)(SCLERA_CB * sh - pink * 12);
+      scleraSpr.writePixel(x, y, rgb565(R, G, B));
+    }
+  }
+  scleraSpr.endWrite();
+  drawVeins();
 }
 
 // ----------------------------------------------------------------------------
@@ -183,7 +331,7 @@ static float randRange(float lo, float hi) {
   return lo + (hi - lo) * ((xrand() & 0xFFFF) / 65535.0f);
 }
 
-static void scheduleBlink(uint32_t now) { nextBlinkMs = now + (uint32_t)randRange(2500, 6000); }
+static void scheduleBlink(uint32_t now) { nextBlinkMs = now + (uint32_t)randRange(5000, 12000); }
 static void scheduleIdleMove(uint32_t now) { nextIdleMoveMs = now + (uint32_t)randRange(900, 2600); }
 
 // Default duration per action if the sender passes 0.
@@ -288,26 +436,46 @@ static void drawEye() {
   int py = CY + (int)oy;
   int pupilR = PUPIL_R * pupilScale100 / 100;
 
-  // Sclera
-  canvas.fillCircle(CX, CY, SCLERA_R, COL_SCLERA);
-  // Iris
-  canvas.fillCircle(px, py, IRIS_R, g_irisColor);
-  canvas.drawCircle(px, py, IRIS_R, g_irisRing);
-  canvas.drawCircle(px, py, IRIS_R - 1, g_irisRing);
-  // Pupil
-  canvas.fillCircle(px, py, pupilR, COL_PUPIL);
-  // Catch-light highlight (upper-left of the pupil)
-  canvas.fillCircle(px - 9, py - 9, 6, COL_HILITE);
-
-  // Eyelids: black caps from top and bottom that close in for a blink/squint.
-  int closed = (int)((1.0f - lidOpen) * (SCLERA_R + 4));
-  if (closed > 0) {
-    canvas.fillRect(0, 0, SCREEN, closed, COL_BG);
-    canvas.fillRect(0, SCREEN - closed, SCREEN, closed, COL_BG);
+  // ---- sclera: blit the baked eyeball, shifted by the SAME offset as the iris
+  //      so white + veins rotate with the gaze (rigid eyeball) ----
+  if (scleraSpr.width() > 0) {
+    scleraSpr.pushSprite(&canvas, px - ETC, py - ETC);  // eyeball centre -> (px,py)
+  } else {
+    canvas.fillCircle(px, py, SCLERA_R, rgb565(SCLERA_CR, SCLERA_CG, SCLERA_CB));
+    for (int i = 0; i < 22; i++)
+      canvas.drawCircle(px, py, SCLERA_R - i,
+                        mix565(150, 158, 170, SCLERA_CR, SCLERA_CG, SCLERA_CB, i / 21.0f));
   }
 
-  // Keep the corners outside the round bezel black.
-  canvas.drawCircle(CX, CY, SCLERA_R + 1, COL_BG);
+  // ---- iris: blit the precomputed photo texture (transparent outside) ----
+  if (irisSpr.width() > 0) {
+    irisSpr.pushSprite(&canvas, px - IRIS_TC, py - IRIS_TC, IRIS_KEY);
+  } else {
+    canvas.fillCircle(px, py, IRIS_R, irisShade(0.9f));  // fallback if alloc failed
+  }
+
+  // ---- pupil ----
+  canvas.fillCircle(px, py, pupilR, COL_BG);
+  canvas.drawCircle(px, py, pupilR + 1, irisShade(0.22f));  // subtle dark rim
+
+  // ---- corneal dome highlights (glassy, 3D) ----
+  canvas.fillCircle(px - 15, py - 19, 8, rgb565(235, 238, 245));  // soft main catch-light
+  canvas.fillCircle(px - 13, py - 17, 4, rgb565(255, 255, 255));  // sharp core
+  canvas.fillCircle(CX + 26, CY + 30, 5, rgb565(208, 214, 226));  // faint wet sclera reflection
+
+  // ---- eyelids: curved upper/lower lids for blink/squint ----
+  if (lidOpen < 0.995f) {
+    const uint16_t LID = rgb565(38, 30, 34);  // dark warm lid
+    const int RLID = 240;                      // big radius -> gentle curve
+    float c = 1.0f - lidOpen;                  // 0 open .. 1 closed
+    int topEdge = (int)((CY - SCLERA_R - 8) + c * (SCLERA_R + 8));
+    int botEdge = (int)((CY + SCLERA_R + 8) - c * (SCLERA_R + 8));
+    canvas.fillCircle(CX, topEdge - RLID, RLID, LID);  // upper lid (curves down)
+    canvas.fillCircle(CX, botEdge + RLID, RLID, LID);  // lower lid (curves up)
+  }
+
+  // ---- round bezel mask: clean black rim outside the eyeball ----
+  for (int i = 1; i <= 6; i++) canvas.drawCircle(CX, CY, SCLERA_R + i, COL_BG);
 
   canvas.pushSprite(0, 0);
 }
@@ -334,6 +502,8 @@ void setup() {
   }
 
   setIrisColor(0x20, 0x60, 0xFF);  // default blue until first CONFIG arrives
+  buildSclera();                   // bake the spherical eyeball once (PSRAM)
+  buildIrisTexture();              // render the initial iris texture
   initEspNow();
 
   uint32_t now = millis();
@@ -348,7 +518,9 @@ void loop() {
   if (g_net.configDirty) {
     g_net.configDirty = false;
     setIrisColor(g_net.cfgR, g_net.cfgG, g_net.cfgB);
+    g_irisDirty = true;
   }
+  if (g_irisDirty) buildIrisTexture();  // regenerate the iris texture on color change
 
   // ---- accept a new action (dedupe by id) ----
   if (g_net.actionPending && g_net.actionId != actLastId) {
@@ -417,5 +589,5 @@ void loop() {
   }
 
   drawEye();
-  delay(16);  // ~60 fps cap
+  delay(8);  // frame pacing; the SPI push is the real fps limit
 }

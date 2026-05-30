@@ -564,10 +564,10 @@ void loop() {
   //      each eye's own random blink timer drifts independently. Eyes fall back to
   //      self-blinking only when they hear no Core2 (true standalone). ----
   static uint32_t nextBlinkMs = 0;
-  if (nextBlinkMs == 0) nextBlinkMs = now + 3000;
+  if (nextBlinkMs == 0) nextBlinkMs = now + 5000;
   if ((int32_t)(now - nextBlinkMs) >= 0) {
     sendAction(ACT_BLINK);
-    nextBlinkMs = now + 2500 + (esp_random() % 3500);  // 2.5 .. 6.0 s
+    nextBlinkMs = now + 5000 + (esp_random() % 7000);  // 5 .. 12 s (half as often)
   }
 
   // ---- periodic UI refresh ----
