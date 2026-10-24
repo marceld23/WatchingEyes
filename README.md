@@ -116,25 +116,62 @@ eyes: it briefly takes over the pupils/lids and hands control straight back.
 
 ## Core2 configurator UI
 
-The Core2 touch screen has three tabs:
+The Core2 touch screen has five tabs:
 
 ```text
-┌───────── AIM ─────────┬──── COLOR ────┬──── ACTION ────┐
-│ Touch pad to aim the  │ 8 iris-color  │ 8 expression   │
-│ eyes (Mode B). Shows  │ swatches.     │ buttons.       │
-│ "camera driving" in   │ Tap to apply  │ Tap to fire    │
-│ Mode A.               │ + save to NVS │ once.          │
-└───────────────────────┴───────────────┴────────────────┘
-status bar: mode | gaze x,y | detected | selected iris color
+┌─── AIM ───┬── COLOR ──┬─── ACT ───┬── SOUND ──┬────── SETUP ───────┐
+│ Touch pad │ 8 iris    │ 8 expres- │ 6 sound   │ AUTO | BLUETOOTH   │
+│ to aim    │ swatches, │ sion      │ tiles,    │ auto mode switches │
+│ (Mode B)  │ saved     │ buttons   │ play/stop,│ / speaker scan +   │
+│           │ to NVS    │           │ volume    │ pairing            │
+└───────────┴───────────┴───────────┴───────────┴────────────────────┘
+status bar: mode | gaze x,y | detected | iris color | BT AUTO SND | battery
 ```
 
 - **AIM** — in standalone mode, drag inside the pad to aim the eyes; a green dot
   shows the current target. In camera mode the pad is replaced by a status note
-  (the UnitV2 is driving the gaze), while COLOR and ACTION stay fully usable.
+  (the UnitV2 is driving the gaze), while the other tabs stay fully usable.
 - **COLOR** — eight iris swatches (blue, cyan, green, amber, red, violet, hazel,
   gray). The selection is broadcast immediately and stored in NVS, so it
   survives a reboot and is re-sent periodically for freshly powered-on eyes.
-- **ACTION** — eight one-shot expressions (see table below).
+- **ACT** — eight one-shot expressions (see table below).
+- **SOUND** — tap a tile to select a sound effect, **PLAY** / **STOP** to play
+  it, **−** / **+** for volume (saved). Sound goes to the connected Bluetooth
+  speaker, or to the Core2's built-in speaker when none is connected.
+- **SETUP › BLUETOOTH** — **SCAN** runs a ~13 s search for A2DP speakers (put the
+  speaker into pairing mode); tap one to connect. The speaker is remembered and
+  reconnected automatically (paged every 20 s while it is off). **FORGET**
+  disconnects and stops reconnecting.
+- **SETUP › AUTO** — the autopilot. While **ON** it independently fires, at
+  random:
+  - **Sounds** — a random sound effect (never the same twice in a row), with
+    long pauses;
+  - **Eyes** — a random expression (look-around, squint, roll, wide, wink,
+    cross);
+  - **Colors** — a temporary iris color (not saved; the saved color returns when
+    auto mode or the Colors switch is turned off).
+
+  **Pause** (Short / Medium / Long) sets the pacing, e.g. sounds every
+  20–60 s / 45–150 s / 2–5 min. Gaze stays untouched (camera or touch keep
+  steering) and the regular synchronized blink keeps running. All settings are
+  saved.
+
+### Sound effects
+
+Sounds are stored on the Core2's flash (LittleFS) as raw PCM — 44.1 kHz,
+16-bit, mono (~88 KB/s). The source WAVs live in `assets/sounds_src/`;
+`tools/convert_sounds.py` downmixes, resamples, trims silence and normalizes
+them into `data/sounds/<name>.pcm`. The firmware lists `/sounds` at boot, so to
+add a sound just drop in a WAV and re-flash the filesystem:
+
+```bash
+uv run tools/convert_sounds.py
+pio run -e m5stack-core2 -t uploadfs
+```
+
+Bluetooth and ESP-NOW share the Core2's single radio. To keep the eye stream
+smooth, the Core2 never searches for devices in the background — only when you
+press SCAN.
 
 ### Available actions
 
@@ -400,10 +437,18 @@ WatchingEyes/
 │   └── gaze_protocol.h        # shared ESP-NOW message contract (all devices)
 ├── src/
 │   ├── core2/
-│   │   └── core2_main.cpp      # controller + configurator (M5Unified)
+│   │   ├── core2_main.cpp      # controller + configurator UI (M5Unified)
+│   │   ├── audio.h/.cpp        # BT A2DP speaker link, built-in speaker, player
+│   │   └── auto_mode.h/.cpp    # random sounds / expressions / colors
 │   └── eye/
 │       ├── eye_main.cpp        # eye rendering + ESP-NOW receive (LovyanGFX)
 │       └── display_config.h    # GC9A01 / Waveshare pin map
+├── assets/sounds_src/         # original 48 kHz WAV sound effects
+├── data/sounds/               # converted PCM -> Core2 LittleFS (uploadfs)
+├── partitions_core2.csv       # Core2: 3 MB app + ~12.8 MB LittleFS
+├── tools/
+│   ├── convert_sounds.py      # WAV -> 44.1 kHz mono PCM for the Core2
+│   └── unitv2_sim.py          # UnitV2 JSON simulator
 ├── lib/                       # project-local libraries
 └── test/                      # tests
 ```
@@ -415,6 +460,7 @@ WatchingEyes/
 pio run -e m5stack-core2 -e eye-left -e eye-right
 
 # flash each device (connect one at a time, adjust the port)
+pio run -e m5stack-core2 -t uploadfs   # once: sound effects (LittleFS)
 pio run -e m5stack-core2 -t upload
 pio run -e eye-left  -t upload
 pio run -e eye-right -t upload
